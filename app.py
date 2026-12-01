@@ -1,24 +1,59 @@
-def make_safe_rect(page, x0, y0, x1, y1):
-    pr = page.rect
-    left = max(pr.x0 + 2.0, min(x0, x1))
-    right = min(pr.x1 - 2.0, max(x0, x1))
-    top = max(pr.y0 + 2.0, min(y0, y1))
-    bottom = min(pr.y1 - 2.0, max(y0, y1))
-    if right - left < 10.0 or bottom - top < 6.0:
-        return None
-    rect = fitz.Rect(left, top, right, bottom)
-    return rect if (rect.is_valid and not rect.is_empty) else None
+import io
+import re
+import zipfile
+import fitz
+import streamlit as st
+
+st.set_page_config(page_title="PDF 金額框工具")
+st.title("PDF Amount 欄自動加框 & 計數")
+
+uploaded_files = st.file_uploader(
+    "上傳 PDF（可揀 1 個或多個）",
+    type=["pdf"],
+    accept_multiple_files=True,
+)
+
+x_left = st.number_input("Amount 欄左邊界 X", value=495.0, step=5.0)
+x_right = st.number_input("Amount 欄右邊界 X", value=565.0, step=5.0)
+box_height = st.number_input("文字框高度", value=15.0, step=1.0)
+font_size = st.number_input("字體大小", value=9.5, step=0.5)
+add_subtotal = st.checkbox("每頁最尾自動加 Sub Total 框", value=True)
 
 
-def add_box(page, rect, name, read_only=False):
+def get_amount_x(page, left_def, right_def):
+    rects = page.search_for("AMOUNT") or page.search_for("Amount")
+    if not rects:
+        return left_def, right_def
+    r = rects[0]
+    return max(r.x0 - 5.0, 400.0), max(r.x1 + 10.0, r.x0 + 60.0)
+
+
+def get_item_ys(page):
+    words = page.get_text("words")
+    pat = re.compile(r"^[A-Z]?\d+(\.\d+)?$|^[A-Z]$")
+    ys = []
+    for w in sorted(words, key=lambda x: (x[1], x[0])):
+        x0, y0, x1, y1, txt = w[0], w[1], w[2], w[3], w[4].strip()
+        if y0 < 90:
+            continue
+        if x0 <= 100.0 and pat.match(txt):
+            y_mid = (y0 + y1) / 2.0
+            if not ys or abs(ys[-1] - y_mid) > 10.0:
+                ys.append(y_mid)
+    return ys
+
+
+def add_widget_box(page, rect, name, read_only=False):
+    if rect.width < 10 or rect.height < 6:
+        return
     w = fitz.Widget()
-    w.field_name = str(name)
+    w.field_name = name
     w.field_type = fitz.PDF_WIDGET_TYPE_TEXT
     w.rect = rect
     w.text_font = "Helv"
-    w.text_fontsize = float(font_size)
-    w.text_color = (0.0, 0.0, 0.0)
-    w.fill_color = (1.0, 1.0, 1.0) if not read_only else (0.95, 0.95, 0.95)
+    w.text_fontsize = font_size
+    w.text_color = (0, 0, 0)
+    w.fill_color = (1, 1, 1) if not read_only else (0.95, 0.95, 0.95)
     w.border_color = (0.65, 0.65, 0.65) if not read_only else (0.35, 0.35, 0.35)
     w.border_width = 0.5 if not read_only else 0.8
     w.text_align = fitz.TEXT_ALIGN_RIGHT
@@ -39,55 +74,66 @@ def add_box(page, rect, name, read_only=False):
 
 def process_pdf(pdf_bytes):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    box_count = 0
+    total_boxes = 0
 
     for p_idx, page in enumerate(doc):
-        left, right = get_amount_x_range(page, x_left, x_right)
-        ys = get_row_y_list(page)
+        left, right = get_amount_x(page, x_left, x_right)
+        ys = get_item_ys(page)
         names = []
 
         for r_idx, y_mid in enumerate(ys, start=1):
-            rect = make_safe_rect(
-                page,
-                left,
-                y_mid - box_height / 2.0,
-                right,
-                y_mid + box_height / 2.0,
-            )
-            if rect is None:
-                continue
+            rect = fitz.Rect(left, y_mid - box_height / 2.0, right, y_mid + box_height / 2.0)
             fname = f"p{p_idx + 1}_amt_{r_idx}"
-            add_box(page, rect, fname, read_only=False)
+            add_widget_box(page, rect, fname, read_only=False)
             names.append(fname)
-            box_count += 1
+            total_boxes += 1
 
         if add_subtotal and ys and names:
             sub_y = ys[-1] + 24.0
-            sub_rect = make_safe_rect(
-                page,
-                left,
-                sub_y - box_height / 2.0,
-                right,
-                sub_y + box_height / 2.0,
-            )
-            if sub_rect is not None:
-                sub_name = f"p{p_idx + 1}_subtotal"
-                add_box(page, sub_rect, sub_name, read_only=True)
+            sub_rect = fitz.Rect(left, sub_y - box_height / 2.0, right, sub_y + box_height / 2.0)
+            sub_name = f"p{p_idx + 1}_subtotal"
+            add_widget_box(page, sub_rect, sub_name, read_only=True)
 
-                expr = " + ".join(
-                    [
-                        f"(Number((this.getField('{n}') ? this.getField('{n}').value : '0').toString().replace(/,/g, '')) || 0)"
-                        for n in names
-                    ]
-                )
-                for w in page.widgets():
-                    if w.field_name == sub_name:
-                        w.script_calculate = (
-                            f"var total = {expr};"
-                            "event.value = Number(total).toLocaleString('en-US', {maximumFractionDigits: 2});"
-                        )
-                        w.update()
+            expr = " + ".join(
+                [
+                    f"(Number((this.getField('{n}') ? this.getField('{n}').value : '0').toString().replace(/,/g, '')) || 0)"
+                    for n in names
+                ]
+            )
+            for w in page.widgets():
+                if w.field_name == sub_name:
+                    w.script_calculate = (
+                        f"var total = {expr};"
+                        "event.value = Number(total).toLocaleString('en-US', {maximumFractionDigits: 2});"
+                    )
+                    w.update()
 
     out = doc.tobytes()
     doc.close()
-    return out, box_count
+    return out, total_boxes
+
+
+if uploaded_files and st.button("產生可填寫 PDF", type="primary"):
+    results = []
+    count_all = 0
+    for f in uploaded_files:
+        data, cnt = process_pdf(f.read())
+        count_all += cnt
+        results.append((f.name.rsplit(".", 1)[0] + "_fillable.pdf", data))
+
+    st.success(f"完成！共處理 {len(results)} 份 PDF，建立 {count_all} 個金額框。")
+
+    if len(results) == 1:
+        name, data = results[0]
+        st.download_button(f"下載 {name}", data=data, file_name=name, mime="application/pdf")
+    else:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name, data in results:
+                zf.writestr(name, data)
+        st.download_button(
+            f"一鍵下載全部 {len(results)} 份（ZIP）",
+            data=buf.getvalue(),
+            file_name="fillable_pdfs.zip",
+            mime="application/zip",
+        )
